@@ -285,7 +285,8 @@ bool CKeybindManager::onKeyEvent(std::any event, SP<IKeyboard> keyboard) {
         return result.passEvent && !DRAG_WAS_ACTIVE;
     }
 
-    const bool FORWARDED = pressedInput->forwarded;
+    const bool FORWARDED        = pressedInput->forwarded;
+    const bool MODIFIER_RELEASE = pressedInput->key.modifier.has_value();
     invokeDeferredBinds(pressedInput->key, keyboard, keyboard);
     pressedInput = m_inputState.find(KEY, keyboard);
     if (!pressedInput) {
@@ -293,7 +294,7 @@ bool CKeybindManager::onKeyEvent(std::any event, SP<IKeyboard> keyboard) {
         return FORWARDED && !DRAG_WAS_ACTIVE;
     }
 
-    processEvent(
+    const auto RESULT = processEvent(
         {
             .heldKeys         = m_inputState.heldKeys(),
             .trigger          = pressedInput->key,
@@ -305,7 +306,9 @@ bool CKeybindManager::onKeyEvent(std::any event, SP<IKeyboard> keyboard) {
         },
         keyboard, pressedInput);
     m_inputState.release(KEY, keyboard);
-    shadowBinds();
+    // Releasing an unused modifier is not a competing shortcut. Keep suppression
+    // from earlier shortcuts, but do not shadow the other modifier's pending release.
+    updateShadowedBinds(!MODIFIER_RELEASE || !RESULT.passEvent, std::nullopt, nullptr);
     return FORWARDED && !DRAG_WAS_ACTIVE;
 }
 
@@ -751,6 +754,14 @@ void CKeybindManager::scheduleRepeat(const std::vector<PBind>& binds, const SBin
 }
 
 void CKeybindManager::shadowBinds(const std::optional<SResolvedKey>& excluded, const SP<IHID>& excludedDevice) {
+    updateShadowedBinds(true, excluded, excludedDevice);
+}
+
+void CKeybindManager::updateShadowedBinds(bool createReleaseShadows, const std::optional<SResolvedKey>& excluded, const SP<IHID>& excludedDevice) {
+    std::unordered_set<WP<CBind>> previousShadows;
+    if (!createReleaseShadows)
+        previousShadows = m_shadowed;
+
     m_shadowed.clear();
     if (!g_pInputManager)
         return;
@@ -767,6 +778,8 @@ void CKeybindManager::shadowBinds(const std::optional<SResolvedKey>& excluded, c
         // Multi-key release binds retain their armed state as earlier chord keys are released.
         // Their overlap suppression is tracked on the armed input instead of through m_shadowed.
         const bool MATCH_RELEASE = bind->hasFlag(BIND_FLAG_RELEASE) && bind->chordSize() <= 1;
+        if (MATCH_RELEASE && !createReleaseShadows && !previousShadows.contains(bind))
+            continue;
 
         for (const auto& input : m_inputState.pressed()) {
             const auto device = input.device.lock();

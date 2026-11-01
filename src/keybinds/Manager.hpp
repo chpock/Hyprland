@@ -61,6 +61,7 @@ namespace Keybinds {
         void                          invokeDeferredBinds(const SResolvedKey& key, const SP<IHID>& device, const SP<IKeyboard>& keyboard = nullptr);
         void                          suppressSubChords(const PBind& completed, const SBindEventContext& context);
         bool                          isSuppressed(const SPressedInput& input, const PBind& bind) const;
+        void                          updateShadowedBinds(bool createReleaseShadows, const std::optional<SResolvedKey>& excluded, const SP<IHID>& excludedDevice);
         void                          cancelTimedBinds();
         void                          scheduleLongPress(const std::vector<PBind>& binds, const SBindEventContext& context, const SP<IKeyboard>& keyboard, bool requiresHeldInput);
         void                          scheduleRepeat(const std::vector<PBind>& binds, const SBindEventContext& context, const SP<IKeyboard>& keyboard, bool requiresHeldInput);

@@ -926,3 +926,93 @@ TEST_CASE(luaDispatcherStrings) {
     EXPECT_STARTS_WITH(getFromSocket("/repl return B.handler"), "function: ");
     OK(getFromSocket("/eval B:unbind()"));
 }
+
+TEST_CASE(modifierOnlyReleaseOrder) {
+    constexpr uint32_t CTRL_L  = KEY_LEFTCTRL + 8;
+    constexpr uint32_t SHIFT_L = KEY_LEFTSHIFT + 8;
+    constexpr uint32_t P       = KEY_P + 8;
+
+    const auto         counts = [] { return getFromSocket("/repl return _G.hyprtester_modifier_release .. ':' .. _G.hyprtester_modifier_shortcut"); };
+
+    OK(getFromSocket("/eval do "
+                     "_G.hyprtester_modifier_release = 0; "
+                     "_G.hyprtester_modifier_shortcut = 0; "
+                     "local function released() _G.hyprtester_modifier_release = _G.hyprtester_modifier_release + 1 end; "
+                     "hl.bind('SHIFT + CONTROL + Control_L', released, { release = true }); "
+                     "hl.bind('SHIFT + CONTROL + Shift_L', released, { release = true }); "
+                     "hl.bind('SHIFT + CONTROL + P', function() _G.hyprtester_modifier_shortcut = _G.hyprtester_modifier_shortcut + 1 end) "
+                     "end"));
+
+    for (const bool withShortcut : {false, true}) {
+        for (const bool controlFirst : {true, false}) {
+            for (const bool releaseFirst : {true, false}) {
+                const auto firstKey  = controlFirst ? CTRL_L : SHIFT_L;
+                const auto secondKey = controlFirst ? SHIFT_L : CTRL_L;
+                const auto firstMod  = controlFirst ? MOD_CTRL : MOD_SHIFT;
+                const auto secondMod = controlFirst ? MOD_SHIFT : MOD_CTRL;
+
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    NLog::log("Modifier release: controlFirst={}, releaseFirst={}, withShortcut={}, repeat={}", controlFirst, releaseFirst, withShortcut, repeat);
+                    OK(getFromSocket("/eval _G.hyprtester_modifier_release = 0; _G.hyprtester_modifier_shortcut = 0"));
+                    OK(getFromSocket(pluginKeybindMaskCmd(true, {}, firstKey)));
+                    OK(getFromSocket(pluginKeybindMaskCmd(true, {firstMod}, secondKey)));
+                    EXPECT(counts(), "0:0");
+
+                    if (withShortcut) {
+                        OK(getFromSocket(pluginKeybindMaskCmd(true, {MOD_CTRL, MOD_SHIFT}, P)));
+                        EXPECT(counts(), "0:1");
+                        OK(getFromSocket(pluginKeybindMaskCmd(false, {MOD_CTRL, MOD_SHIFT}, P)));
+                        EXPECT(counts(), "0:1");
+                    }
+
+                    OK(getFromSocket(pluginKeybindMaskCmd(false, {releaseFirst ? secondMod : firstMod}, releaseFirst ? firstKey : secondKey)));
+                    EXPECT(counts(), std::format("{}:{}", !withShortcut && !releaseFirst ? 1 : 0, withShortcut ? 1 : 0));
+                    OK(getFromSocket(pluginKeybindMaskCmd(false, {}, releaseFirst ? secondKey : firstKey)));
+                    EXPECT(counts(), withShortcut ? "0:1" : "1:0");
+                }
+            }
+        }
+    }
+
+    OK(getFromSocket("/eval do "
+                     "hl.unbind('SHIFT + CONTROL + Control_L'); "
+                     "hl.unbind('SHIFT + CONTROL + Shift_L'); "
+                     "hl.unbind('SHIFT + CONTROL + P'); "
+                     "_G.hyprtester_modifier_release = nil; "
+                     "_G.hyprtester_modifier_shortcut = nil "
+                     "end"));
+}
+
+TEST_CASE(modifierReleaseConsumption) {
+    constexpr uint32_t CTRL_L  = KEY_LEFTCTRL + 8;
+    constexpr uint32_t SHIFT_L = KEY_LEFTSHIFT + 8;
+    const auto         counts  = [] { return getFromSocket("/repl return _G.hyprtester_control_release .. ':' .. _G.hyprtester_shift_release"); };
+
+    for (const bool nonConsuming : {false, true}) {
+        NLog::log("Modifier release consumption: nonConsuming={}", nonConsuming);
+        OK(getFromSocket("/eval do "
+                         "_G.hyprtester_control_release = 0; "
+                         "_G.hyprtester_shift_release = 0; "
+                         "hl.bind('CONTROL + Control_L', function() _G.hyprtester_control_release = _G.hyprtester_control_release + 1 end, "
+                         "{ release = true, non_consuming = " +
+                         std::string(nonConsuming ? "true" : "false") +
+                         " }); "
+                         "hl.bind('CONTROL + SHIFT + Shift_L', function() _G.hyprtester_shift_release = _G.hyprtester_shift_release + 1 end, { release = true }) "
+                         "end"));
+
+        OK(getFromSocket(pluginKeybindMaskCmd(true, {}, CTRL_L)));
+        OK(getFromSocket(pluginKeybindMaskCmd(true, {MOD_CTRL}, SHIFT_L)));
+        EXPECT(counts(), "0:0");
+        OK(getFromSocket(pluginKeybindMaskCmd(false, {MOD_SHIFT}, CTRL_L)));
+        EXPECT(counts(), "1:0");
+        OK(getFromSocket(pluginKeybindMaskCmd(false, {}, SHIFT_L)));
+        EXPECT(counts(), nonConsuming ? "1:1" : "1:0");
+
+        OK(getFromSocket("/eval do "
+                         "hl.unbind('CONTROL + Control_L'); "
+                         "hl.unbind('CONTROL + SHIFT + Shift_L'); "
+                         "_G.hyprtester_control_release = nil; "
+                         "_G.hyprtester_shift_release = nil "
+                         "end"));
+    }
+}
