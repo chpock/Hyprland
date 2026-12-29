@@ -263,7 +263,7 @@ bool CKeybindManager::onKeyEvent(std::any event, SP<IKeyboard> keyboard) {
         const bool FORWARDED = result.passEvent;
         m_inputState.setForwarded(KEY, keyboard, FORWARDED);
         if (!FORWARDED)
-            shadowBinds(KEY, keyboard);
+            updateShadowedBinds(result.suppressModifierReleases, KEY, keyboard);
 
         return FORWARDED && !DRAG_WAS_ACTIVE;
     }
@@ -293,7 +293,7 @@ bool CKeybindManager::onKeyEvent(std::any event, SP<IKeyboard> keyboard) {
         return FORWARDED && !DRAG_WAS_ACTIVE;
     }
 
-    processEvent(
+    const auto RESULT = processEvent(
         {
             .heldKeys         = m_inputState.heldKeys(),
             .trigger          = pressedInput->key,
@@ -305,7 +305,7 @@ bool CKeybindManager::onKeyEvent(std::any event, SP<IKeyboard> keyboard) {
         },
         keyboard, pressedInput);
     m_inputState.release(KEY, keyboard);
-    shadowBinds();
+    updateShadowedBinds(RESULT.suppressModifierReleases, std::nullopt, nullptr);
     return FORWARDED && !DRAG_WAS_ACTIVE;
 }
 
@@ -468,13 +468,15 @@ void CKeybindManager::onDeviceRemoved(const SP<IHID>& device) {
     shadowBinds();
 }
 
-SBindResult CKeybindManager::processEvent(const SBindEventContext& context, const SP<IKeyboard>& keyboard, SPressedInput* pressedInput) {
+CKeybindManager::SEventResult CKeybindManager::processEvent(const SBindEventContext& context, const SP<IKeyboard>& keyboard, SPressedInput* pressedInput) {
     static auto                      PDISABLEINHIBIT = CConfigValue<Config::INTEGER>("binds:disable_keybind_grabbing");
     static auto                      PDRAGTHRESHOLD  = CConfigValue<Config::INTEGER>("binds:drag_threshold");
 
-    const bool                       INHIBITED = !*PDISABLEINHIBIT && PROTO::shortcutsInhibit->isInhibited();
-    bool                             claimed   = false;
-    SBindResult                      aggregate;
+    const bool                       INHIBITED          = !*PDISABLEINHIBIT && PROTO::shortcutsInhibit->isInhibited();
+    const bool                       MODIFIER           = context.trigger && context.trigger->modifier;
+    bool                             claimed            = false;
+    bool                             reservedForRelease = false;
+    SEventResult                     aggregate;
     std::vector<PBind>               hits;
     std::vector<PBind>               longPressHits;
     std::vector<PBind>               catchAlls;
@@ -535,7 +537,11 @@ SBindResult CKeybindManager::processEvent(const SBindEventContext& context, cons
         if (context.pressed && (bind->hasFlag(BIND_FLAG_NON_CONSUMING) || bind->hasFlag(BIND_FLAG_AUTO_CONSUMING)))
             continue;
 
-        claimed = true;
+        // A sided modifier can also be a chord prefix. Only its own release bind reserves the press.
+        if (context.pressed && MODIFIER && bind->hasFlag(BIND_FLAG_RELEASE) && bind->keys().back().matches(*context.trigger))
+            reservedForRelease = true;
+        else
+            claimed = true;
     }
 
     if (context.pressed && pressedInput) {
@@ -598,8 +604,11 @@ SBindResult CKeybindManager::processEvent(const SBindEventContext& context, cons
 
     if (!PROTO::inputCapture->isCaptured() && !g_layoutManager->dragController()->target())
         g_layoutManager->dragController()->resetDragThresholdReached();
-    aggregate.passEvent = !claimed;
-    if (!claimed && INHIBITED) {
+
+    // Reserving a modifier press keeps it from clients without cancelling another modifier's pending release.
+    aggregate.passEvent                = !claimed && !reservedForRelease;
+    aggregate.suppressModifierReleases = !MODIFIER || claimed;
+    if (aggregate.passEvent && INHIBITED) {
         aggregate.success = false;
         if (aggregate.error.empty())
             aggregate.error = "Keybind handling is disabled due to an inhibitor";
@@ -723,7 +732,7 @@ void CKeybindManager::suppressSubChords(const PBind& completed, const SBindEvent
                 continue;
 
             std::erase_if(input.deferredBinds, [&bind](const auto& weak) { return !weak || weak.lock() == bind; });
-            if (std::ranges::none_of(input.suppressedBinds, [&bind](const auto& weak) { return weak.lock() == bind; }))
+            if (!isSuppressed(input, bind))
                 input.suppressedBinds.emplace_back(bind);
         }
     }
@@ -778,6 +787,10 @@ void CKeybindManager::scheduleRepeat(const std::vector<PBind>& binds, const SBin
 }
 
 void CKeybindManager::shadowBinds(const std::optional<SResolvedKey>& excluded, const SP<IHID>& excludedDevice) {
+    updateShadowedBinds(true, excluded, excludedDevice);
+}
+
+void CKeybindManager::updateShadowedBinds(bool suppressModifierReleases, const std::optional<SResolvedKey>& excluded, const SP<IHID>& excludedDevice) {
     m_shadowed.clear();
     if (!g_pInputManager)
         return;
@@ -795,8 +808,9 @@ void CKeybindManager::shadowBinds(const std::optional<SResolvedKey>& excluded, c
         // Their overlap suppression is tracked on the armed input instead of through m_shadowed.
         const bool MATCH_RELEASE = bind->hasFlag(BIND_FLAG_RELEASE) && bind->chordSize() <= 1;
 
-        for (const auto& input : m_inputState.pressed()) {
-            if (input.key.event)
+        for (auto& input : m_inputState.pressed()) {
+            const bool MODIFIER_RELEASE = MATCH_RELEASE && input.key.modifier;
+            if (input.key.event || (MODIFIER_RELEASE && !suppressModifierReleases))
                 continue;
 
             const auto device = input.device.lock();
@@ -815,6 +829,14 @@ void CKeybindManager::shadowBinds(const std::optional<SResolvedKey>& excluded, c
                 .device           = device,
                 .submap           = input.submapAtPress,
             };
+
+            // Suppress the held trigger until it is released. A full match can disappear
+            // temporarily while both sides of a modifier are held during a shortcut.
+            if (MODIFIER_RELEASE) {
+                if (bind->keys().back().matches(input.key) && bind->matchesContext(CONTEXT) && !isSuppressed(input, bind))
+                    input.suppressedBinds.emplace_back(bind);
+                continue;
+            }
 
             if (bind->matches(CONTEXT) == BIND_MATCH_FULL) {
                 m_shadowed.emplace(bind);
